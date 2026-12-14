@@ -7,6 +7,18 @@ and this project uses semantic versioning once releases are cut.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-14
+
+### Security
+
+- Update filelock from 4.2.1 to 4.3.0 in `uv.lock` to address dependency
+  advisories. The published package's runtime requirements are unchanged.
+
+### Changed
+
+- Update the locked Ruff version to 0.17.6 and pin setup-uv 10.4.2 in the
+  CI and release workflows.
+
 ## [0.4.1] - 2026-11-18
 
 ### Changed
