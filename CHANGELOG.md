@@ -7,6 +7,8 @@ and this project uses semantic versioning once releases are cut.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
 ### Added
 
 - Train on JSONL prompts with exact-match scoring or a custom Python reward.

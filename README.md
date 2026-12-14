@@ -6,11 +6,11 @@ Generation, reference scoring and optimization share one model in one process.
 
 ## Quickstart
 
-Use an Apple Silicon Mac and Python 3.11–3.14. The commands below use the
-development version. From this checkout, install it in a virtual environment:
+Use an Apple Silicon Mac and Python 3.11–3.14. In a virtual environment,
+install the package and train your first adapter.
 
 ```bash
-python -m pip install .
+python -m pip install --upgrade inductive-mlxrl
 mlxrl train
 mlx_lm.generate --model mlx-community/Qwen3-0.6B-4bit \
   --adapter-path runs/quickstart.adapter --ignore-chat-template \
@@ -25,12 +25,12 @@ This is a training smoke test. Evaluate on unseen prompts before claiming gains.
 
 On a 48 GB M4 Max with the model cached, training and export took a median
 **4.66 seconds** with **1.81 GB** peak MLX allocation. See the
-[measurements and smaller memory estimates](benchmarks/results/quickstart_2026-12-14.md).
+[measurements and smaller memory estimates](https://github.com/inductiveML/mlxrl/blob/main/benchmarks/results/quickstart_2026-12-14.md).
 
 ## Train on your own prompts
 
-For a complete Python example, run [examples/custom_reward.py](examples/custom_reward.py).
-For an extended case study, see [teaching a 4B model a taste in names](examples/personal_taste_grpo/README.md).
+For a complete Python example, run [examples/custom_reward.py](https://github.com/inductiveML/mlxrl/blob/main/examples/custom_reward.py).
+For an extended case study, see [teaching a 4B model a taste in names](https://github.com/inductiveML/mlxrl/blob/main/examples/personal_taste_grpo/README.md).
 
 The single-turn CLI accepts a UTF-8 JSONL file. This example rewards a correct
 first word even when the model keeps writing.
@@ -52,7 +52,7 @@ Rows cycle in file order. Without a callback, supply an `answer` for exact
 match after trimming whitespace. A callback can use any extra fields and must
 return a finite number. Only run trusted Python files. A dry run validates
 the records without executing the callback. Custom rows require single-turn
-training with arithmetic CONF disabled. See [SECURITY.md](SECURITY.md).
+training with arithmetic CONF disabled. See [SECURITY.md](https://github.com/inductiveML/mlxrl/blob/main/SECURITY.md).
 
 ## Save and resume
 
@@ -95,7 +95,7 @@ mlxrl train --steps 12 --resume runs/demo --adapter-dir runs/continued
 
 ## Install
 
-Install the latest published release (the Quickstart above requires the development version):
+The Quickstart requires inductive-mlxrl 0.5.0 or later.
 
 ```bash
 pip install inductive-mlxrl
