@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -11,6 +12,7 @@ from typing import Any, cast
 
 import mlx.core as mx
 import mlx.optimizers as optim
+from mlx_lm.models.cache import KVCache, make_prompt_cache
 
 from mlxrl.algo.gigpo import GiGPOAlgorithm
 from mlxrl.algo.grpo import (
@@ -25,6 +27,7 @@ from mlxrl.algo.grpo import (
 )
 from mlxrl.algo.score_centering import ScoreCenteringAlgorithm
 from mlxrl.algorithm import Algorithm
+from mlxrl.checkpoint import Checkpoints
 from mlxrl.confidence import ConfidenceMetrics, ConfidenceWarmStart
 from mlxrl.config import (
     AlgorithmConfig,
@@ -42,6 +45,7 @@ from mlxrl.data.gsm8k import (
     format_gsm8k_prompt,
 )
 from mlxrl.data.rewards import accuracy_reward, format_reward
+from mlxrl.data.tasks import Reward, Row, Tasks, load_reward, read_jsonl
 from mlxrl.echo import EchoSchedule, EchoScheduleName
 from mlxrl.env import EnvFactory, RecurringStateTextEnv, SingleTurnRewardEnv
 from mlxrl.policy.logprobs import pad_token_id_from_tokenizer
@@ -52,7 +56,7 @@ from mlxrl.policy.model import (
     load_policy_with_lora,
 )
 from mlxrl.rollout.agentic import RolloutMode, generate_agentic_trajectories
-from mlxrl.rollout.naive import SamplingConfig, generate_group_rollouts
+from mlxrl.rollout.naive import SamplingConfig, encode_chat_prompt, generate_group_rollouts
 from mlxrl.rollout.optimized import generate_prefix_cached_group_rollouts
 from mlxrl.train.grpo import (
     GRPOBatch,
@@ -361,7 +365,12 @@ def _build_equivalence_batch(
     return batch, metrics.loss
 
 
-def _phase1_gsm8k(args: argparse.Namespace) -> int:
+def _phase1_gsm8k(
+    args: argparse.Namespace,
+    checkpoints: Checkpoints | None = None,
+    tasks: Tasks | None = None,
+) -> int:
+    mx.random.seed(args.seed)
     model, tokenizer, _ = load_policy_with_lora(
         model_id=args.model,
         config=LoRAConfig(
@@ -387,10 +396,32 @@ def _phase1_gsm8k(args: argparse.Namespace) -> int:
     final_metrics = None
     final_completions = None
 
-    for step in range(args.steps):
-        items = [_gsm8k_prompt(args, step * groups_per_step + i) for i in range(groups_per_step)]
-        prompts, answers = zip(*items, strict=True)
-        completions = generate_group_rollouts(
+    start = checkpoints.restore(model, optimizer, confidence) if checkpoints else 0
+    # Fixed batched decoding requires ordinary KV caches on every layer.
+    batched = (
+        checkpoints is not None
+        and args.rollout_mode != "sequential"
+        and all(type(cache) is KVCache for cache in make_prompt_cache(model))
+    )
+    print("rollout: " + ("batched" if batched else "sequential"))
+    generate = generate_prefix_cached_group_rollouts if batched else generate_group_rollouts
+    options = {"batch_groups": True, "compile_decode_step": True} if batched else {}
+    informative = 0
+    for step in range(start, args.steps):
+        indices = range(step * groups_per_step, (step + 1) * groups_per_step)
+        rows: list[Row] = []
+        answers: Sequence[str] = ()
+        if tasks is None:
+            items = [_gsm8k_prompt(args, i) for i in indices]
+            prompts, answers = zip(*items, strict=True)
+        else:
+            rows = [tasks.rows[i % len(tasks.rows)] for i in indices]
+            prompts = tuple(row["prompt"] for row in rows)
+            for prompt in prompts:
+                tokens = encode_chat_prompt(tokenizer, prompt, args.use_chat_template)
+                if len(tokens) > args.max_prompt_len:
+                    raise ConfigError(f"Prompt exceeds max_prompt_len ({args.max_prompt_len}).")
+        completions = generate(
             model=model,
             tokenizer=tokenizer,
             prompts=prompts,
@@ -398,18 +429,27 @@ def _phase1_gsm8k(args: argparse.Namespace) -> int:
             config=sampling,
             seed=args.seed + step,
             use_chat_template=args.use_chat_template,
+            **options,
         )
         rewards: list[float] = []
         accuracies: list[float] = []
         formats: list[float] = []
         for completion in completions:
-            total, accuracy, fmt = _completion_reward(
-                completion.text, answers[completion.prompt_index]
-            )
+            if tasks is None:
+                total, accuracy, fmt = _completion_reward(
+                    completion.text, answers[completion.prompt_index]
+                )
+                accuracies.append(accuracy)
+                formats.append(fmt)
+            else:
+                total = tasks.score(completion.text, rows[completion.prompt_index])
             rewards.append(total)
-            accuracies.append(accuracy)
-            formats.append(fmt)
 
+        mixed = sum(
+            len(set(rewards[i:i + args.group_size])) > 1
+            for i in range(0, len(rewards), args.group_size)
+        )
+        informative += mixed
         batch = batch_from_rollouts(
             model=model,
             completions=completions,
@@ -424,7 +464,8 @@ def _phase1_gsm8k(args: argparse.Namespace) -> int:
         units = ([arithmetic_steps(tokenizer, c.completion_tokens) for c in completions]
                  if confidence.active(step + 1) else [])
         batch, conf_metrics = confidence.apply(
-            batch, units, update=step + 1, group_size=args.group_size, task_scores=accuracies
+            batch, units, update=step + 1, group_size=args.group_size,
+            task_scores=accuracies if tasks is None else None,
         )
         confidence_history.append(conf_metrics)
         if confidence.config.enabled:
@@ -448,17 +489,26 @@ def _phase1_gsm8k(args: argparse.Namespace) -> int:
         final_batch = batch
         final_metrics = metrics
         final_completions = completions
+        if checkpoints:
+            checkpoints.save(model, optimizer, step + 1, confidence)
+        task_metrics = (
+            f"accuracy={sum(accuracies) / len(accuracies):.4f} "
+            f"format={sum(formats) / len(formats):.4f} "
+            if tasks is None else ""
+        )
         print(
             f"step={step + 1:02d} "
             f"reward={metrics.mean_reward:.4f} "
-            f"accuracy={sum(accuracies) / len(accuracies):.4f} "
-            f"format={sum(formats) / len(formats):.4f} "
+            f"{task_metrics}mixed_groups={mixed}/{groups_per_step} "
             f"kl={metrics.kl:.6f} "
             f"clip={metrics.clip_fraction:.6f} "
             f"loss={metrics.loss:.6f}",
             flush=True,
         )
 
+    print(f"mixed_reward_groups: {informative}/{(args.steps - start) * groups_per_step}")
+    if not informative:
+        print("warning: No within-group reward differences. Check the reward and sampling.")
     first_reward, last_reward = reward_trend(reward_history)
     print(f"reward_first_window: {first_reward:.6f}")
     print(f"reward_last_window: {last_reward:.6f}")
@@ -520,6 +570,7 @@ def _namespace_from_train_config(config: TrainConfig) -> argparse.Namespace:
         prompt_format=config.prompt_format,
         confidence=config.confidence,
         max_tokens=config.max_completion_len,
+        max_prompt_len=config.max_prompt_len,
         temperature=config.sampling.temperature,
         top_p=config.sampling.top_p,
         min_p=config.sampling.min_p,
@@ -578,15 +629,75 @@ def _apply_train_overrides(config: TrainConfig, args: argparse.Namespace) -> Tra
     return updated
 
 
+def _train_config(path: str | None) -> TrainConfig:
+    # Only known example paths fall back to packaged recipes. The default never
+    # silently picks up an unrelated config from the current working directory.
+    recipe = Path(path or "examples/qwen3_0_6b_grpo.toml")
+    if recipe.parent == Path("examples") and (path is None or not recipe.exists()):
+        bundled = Path(__file__).parent / "recipes" / recipe.name
+        if bundled.is_file():
+            recipe = bundled
+        elif path is None:
+            recipe = Path(__file__).resolve().parents[1] / recipe
+    return TrainConfig.from_file(recipe)
+
+
 def _phase_train(args: argparse.Namespace) -> int:
     try:
-        config = _apply_train_overrides(TrainConfig.from_file(args.config), args)
-    except ConfigError as error:
-        raise SystemExit(f"Invalid config: {error}") from error
+        config = _apply_train_overrides(_train_config(args.config), args)
+        if args.data and not args.config and not args.output:
+            config = replace(config, output="runs/custom.npz")
+        if args.sequential:
+            config = replace(config, rollout_mode="sequential")
+        if args.reward_file and not args.data:
+            raise ConfigError("--reward-file requires --data.")
+        rows = read_jsonl(args.data) if args.data else None
+        reward = None
+        reward_id = None
+        if args.reward_file:
+            reward_id = hashlib.sha256(args.reward_file.read_bytes()).hexdigest()
+            # A preflight checks the data without executing a user's Python.
+            reward = _dry_reward if args.dry_run else load_reward(args.reward_file)
+        return train(
+            config, data=rows, reward=reward, reward_id=reward_id,
+            adapter_dir=args.adapter_dir, resume=args.resume, init_adapter=args.init_adapter,
+            checkpoint_every=args.checkpoint_every, available_memory_gb=args.available_memory_gb,
+            auto_fit=args.auto_fit, dry_run=args.dry_run,
+        )
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Training error: {error}") from error
 
-    available_memory_gb = args.available_memory_gb
+
+def _dry_reward(completion: str, row: Row) -> float:
+    raise RuntimeError("Cannot score during preflight.")
+
+
+def train(
+    config: TrainConfig, *, data: Sequence[Row] | None = None, reward: Reward | None = None,
+    reward_id: str | None = None, adapter_dir: Path | None = None, resume: Path | None = None,
+    init_adapter: Path | None = None, checkpoint_every: int = 0,
+    available_memory_gb: float | None = None,
+    auto_fit: bool = False, dry_run: bool = False,
+) -> int:
+    """Train on prompt records or the built-in task. Steps include resumed updates.
+
+    A callback receives the decoded completion and its original JSON record.
+    Give stateful or dynamically defined callbacks a versioned reward_id.
+    """
+    config.validate()
+    agentic = normalize_algorithm_name(config.algorithm.name) == "gigpo"
+    if reward is not None and data is None:
+        raise ConfigError("A custom reward requires training data.")
+    if data is not None and (agentic or config.max_turns != 1 or config.confidence.enabled):
+        raise ConfigError("Custom data requires single-turn training without arithmetic CONF.")
+    tasks = Tasks(data, reward) if data is not None else None
+    if reward is not None and not reward_id:
+        fn = reward if hasattr(reward, "__qualname__") else type(reward)
+        reward_id = f"{fn.__module__}.{fn.__qualname__}"
     if available_memory_gb is None and config.iogpu_wired_limit_mb is not None:
         available_memory_gb = config.iogpu_wired_limit_mb / 1024.0
+    if auto_fit and available_memory_gb is None:
+        raise ConfigError("--auto-fit needs --available-memory-gb or iogpu_wired_limit_mb.")
     if available_memory_gb is not None:
         estimate = memory_fit(config, available_memory_gb)
         print(
@@ -599,7 +710,9 @@ def _phase_train(args: argparse.Namespace) -> int:
             print(f"memory_warning: {estimate.warning}")
             if estimate.suggestions:
                 print("memory_suggestions: " + ", ".join(estimate.suggestions))
-            if args.auto_fit:
+            if auto_fit:
+                if estimate.suggested_config is None or estimate.suggested_peak_gb is None:
+                    raise ConfigError("No usable training group fits this memory budget.")
                 config = estimate.suggested_config
                 print(
                     f"memory_auto_fit_peak_gb: {estimate.suggested_peak_gb:.3f} "
@@ -607,22 +720,30 @@ def _phase_train(args: argparse.Namespace) -> int:
                     f"max_completion_len: {config.max_completion_len} "
                     f"gradient_checkpointing: {config.gradient_checkpointing}"
                 )
-            elif not args.dry_run:
-                raise SystemExit("Config is predicted to exceed available memory.")
-    if args.dry_run:
+            elif not dry_run:
+                raise ConfigError("Config is predicted to exceed available memory.")
+    if adapter_dir is None:
+        adapter_dir = validate_output_path(config.output).with_suffix(".adapter")
+    checkpoints = Checkpoints(
+        config=config, directory=adapter_dir,
+        resume=resume, init_adapter=init_adapter, every=checkpoint_every,
+        data_digest=tasks.digest() if tasks else None, reward_id=reward_id,
+    )
+    if dry_run:
         print("config_valid: true")
         print(f"algorithm: {normalize_algorithm_name(config.algorithm.name)}")
         return 0
 
-    if normalize_algorithm_name(config.algorithm.name) == "gigpo":
-        return _phase_agentic_train(config)
+    if agentic:
+        return _phase_agentic_train(config, checkpoints)
 
     namespace = _namespace_from_train_config(config)
     namespace._algorithm_override = _algorithm_from_config(config)
-    return _phase1_gsm8k(namespace)
+    return _phase1_gsm8k(namespace, checkpoints, tasks)
 
 
-def _phase_agentic_train(config: TrainConfig) -> int:
+def _phase_agentic_train(config: TrainConfig, checkpoints: Checkpoints) -> int:
+    mx.random.seed(config.seed)
     model, tokenizer, _ = load_policy_with_lora(
         model_id=config.model_id,
         config=LoRAConfig(
@@ -656,7 +777,8 @@ def _phase_agentic_train(config: TrainConfig) -> int:
     print(f"env_name: {config.env_name}")
     print(f"rollout_mode: {config.rollout_mode}")
 
-    for step in range(config.steps):
+    start = checkpoints.restore(model, optimizer)
+    for step in range(start, config.steps):
         task = f"{config.env_name}: task {step}"
         trajectories = generate_agentic_trajectories(
             model=model,
@@ -693,6 +815,7 @@ def _phase_agentic_train(config: TrainConfig) -> int:
         kl_history.append(metrics.kl)
         final_batch = batch
         final_metrics = metrics
+        checkpoints.save(model, optimizer, step + 1)
         print(
             f"step={step + 1:02d} "
             f"reward={metrics.mean_reward:.4f} "
@@ -958,7 +1081,14 @@ def build_parser() -> argparse.ArgumentParser:
         "train",
         help="Run config-driven GRPO-family training.",
     )
-    train.add_argument("--config", required=True)
+    train.add_argument("--config", help="TOML/JSON recipe (default: bundled Qwen3 0.6B demo)")
+    train.add_argument("--data", type=Path, help="JSONL prompt and answer records")
+    train.add_argument("--reward-file", type=Path, help="Trusted .py defining reward(text, row)")
+    train.add_argument("--adapter-dir", type=Path, help="MLX-LM adapter and trainer directory")
+    train.add_argument("--init-adapter", type=Path, help="Start fresh from exported LoRA weights")
+    train.add_argument("--resume", type=Path, help="Continue a checkpoint up to --steps total")
+    train.add_argument("--checkpoint-every", type=int, default=0, help="Also save every N steps")
+    train.add_argument("--sequential", action="store_true", help="Disable batched rollouts")
     train.add_argument("--model", default=None)
     train.add_argument("--steps", type=int, default=None)
     train.add_argument("--group-size", type=int, default=None)

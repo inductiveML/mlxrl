@@ -118,7 +118,7 @@ gigpo_normalization = "center"
 
 
 def test_train_config_rejects_incoherent_values() -> None:
-    with pytest.raises(ConfigError, match="group_size must be at least 1"):
+    with pytest.raises(ConfigError, match="group_size must be at least 2"):
         TrainConfig.from_mapping({"group_size": 0})
 
 
@@ -195,6 +195,8 @@ def test_memory_fit_flags_large_9b_config_and_suggests_fallback() -> None:
     assert not estimate.fits
     assert estimate.estimated_peak_gb > 48.0
     assert estimate.estimated_peak_gb < 150.0
+    assert estimate.suggested_config is not None
+    assert estimate.suggested_peak_gb is not None
     assert estimate.suggested_peak_gb <= 48.0
     assert estimate.suggested_config.gradient_checkpointing
     assert estimate.suggested_config.group_size == 4
@@ -263,3 +265,35 @@ def test_memory_estimator_matches_measured_anchors() -> None:
     assert abs(estimate_peak_memory_gb(standard_06b) - 6.2) < 0.1
     assert abs(estimate_peak_memory_gb(qwen35_g4_checkpoint) - 45.9) < 0.1
     assert abs(estimate_peak_memory_gb(qwen35_short_no_checkpoint) - 36.0) < 0.1
+
+
+@pytest.mark.parametrize("budget", [8, 16, 24, 48])
+def test_auto_fit_requires_real_group_and_feasible_budget(budget) -> None:
+    config = TrainConfig(
+        model_id="mlx-community/Qwen3.5-9B-MLX-4bit", group_size=2,
+        max_prompt_len=97, max_completion_len=512, gradient_checkpointing=True,
+    )
+    fit = memory_fit(config, budget)
+    if budget == 8:
+        assert fit.suggested_config is None
+        assert fit.suggested_peak_gb is None
+        assert "No fallback" in str(fit.warning)
+    else:
+        assert fit.suggested_config is not None
+        assert fit.suggested_config.group_size >= 2
+        assert estimate_peak_memory_gb(fit.suggested_config) <= budget
+
+
+@pytest.mark.parametrize("budget", [float("nan"), float("inf"), -1, 0])
+def test_auto_fit_rejects_invalid_budget(budget) -> None:
+    with pytest.raises(ConfigError, match="positive"):
+        memory_fit(TrainConfig(), budget)
+
+
+def test_short_completion_auto_fit_never_increases_length() -> None:
+    fit = memory_fit(TrainConfig(group_size=32, max_completion_len=16), 3)
+    assert not fit.fits
+    assert fit.suggested_config is not None
+    assert fit.suggested_config.max_completion_len == 16
+    with pytest.raises(ConfigError, match="at least 2"):
+        TrainConfig(group_size=1).validate()

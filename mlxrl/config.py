@@ -169,8 +169,8 @@ class TrainConfig:
             raise ConfigError("model_id must be non-empty.")
         if self.quant_bits not in {4, 8, 16}:
             raise ConfigError("quant_bits must be one of: 4, 8, 16.")
-        if self.group_size < 1:
-            raise ConfigError("group_size must be at least 1.")
+        if type(self.group_size) is not int or self.group_size < 2:
+            raise ConfigError("group_size must be at least 2 for group-relative training.")
         if type(self.groups_per_step) is not int or self.groups_per_step < 1:
             raise ConfigError("groups_per_step must be a positive integer.")
         if self.groups_per_step != 1 and self.max_turns != 1:
@@ -269,8 +269,8 @@ class MemoryEstimate:
     estimated_peak_gb: float
     available_gb: float
     fits: bool
-    suggested_config: TrainConfig
-    suggested_peak_gb: float
+    suggested_config: TrainConfig | None
+    suggested_peak_gb: float | None
     suggestions: tuple[str, ...]
     confidence: str
     reduction_hint: str | None = None
@@ -279,6 +279,11 @@ class MemoryEstimate:
     def warning(self) -> str | None:
         if self.fits:
             return None
+        if self.suggested_peak_gb is None:
+            return (
+                f"estimated peak {self.estimated_peak_gb:.2f} GB exceeds available "
+                f"{self.available_gb:.2f} GB. No fallback fits with group_size >= 2."
+            )
         return (
             f"estimated peak {self.estimated_peak_gb:.1f} GB exceeds available "
             f"{self.available_gb:.1f} GB ({self.confidence}); suggested fallback estimates "
@@ -358,7 +363,11 @@ def estimate_peak_memory_gb(config: TrainConfig) -> float:
     if config.max_turns > 1:
         single_turn_length = config.max_prompt_len + config.max_completion_len
         trajectory_factor = (sequence_len / max(single_turn_length, 1)) ** 0.35
+    # Short 0.6B jobs still pay for the model, LoRA gradients and Adam state.
+    # The 8-update Quickstart peaked at 1.814 decimal GB on M4 Max.
+    floor = 1.814 if config.model_id == "mlx-community/Qwen3-0.6B-4bit" else 0.0
     peak = max(
+        floor,
         0.75 + 0.55 * model_b * quant_factor,
         6.2
         * (model_b / 0.6) ** 0.72
@@ -387,9 +396,9 @@ def memory_reduction_hint(config: TrainConfig) -> str | None:
 
     if _is_qwen35_9b_hybrid(config.model_id) and not config.gradient_checkpointing:
         return "enable gradient_checkpointing"
-    if config.rollout_mode == "parallel_per_turn" and config.group_size > 1:
+    if config.max_turns > 1 and config.rollout_mode == "parallel_per_turn":
         return "set rollout_mode='sequential' or reduce group_size"
-    if config.group_size > 1:
+    if config.group_size > 2:
         return "reduce group_size"
     if config.max_completion_len > 32:
         return "reduce max_completion_len"
@@ -457,7 +466,7 @@ def memory_fit(config: TrainConfig, available_unified_memory_gb: float) -> Memor
     """Estimate whether a config fits and suggest the largest simple fallback."""
 
     config.validate()
-    if available_unified_memory_gb <= 0:
+    if not math.isfinite(available_unified_memory_gb) or available_unified_memory_gb <= 0:
         raise ConfigError("available_unified_memory_gb must be positive.")
     estimate = estimate_peak_memory_gb(config)
     confidence = memory_confidence(config)
@@ -476,8 +485,9 @@ def memory_fit(config: TrainConfig, available_unified_memory_gb: float) -> Memor
 
     candidates: list[tuple[float, int, int, bool, TrainConfig]] = []
     for checkpoint in {config.gradient_checkpointing, True}:
-        for group_size in range(1, config.group_size + 1):
-            for tokens in range(32, config.max_completion_len + 1, 32):
+        for group_size in range(2, config.group_size + 1):
+            lengths = range(32, config.max_completion_len, 32)
+            for tokens in (*lengths, config.max_completion_len):
                 candidate = replace(
                     config,
                     group_size=group_size,
@@ -491,19 +501,17 @@ def memory_fit(config: TrainConfig, available_unified_memory_gb: float) -> Memor
                             group_size * tokens,
                             group_size,
                             tokens,
-                            checkpoint,
+                            checkpoint == config.gradient_checkpointing,
                             candidate,
                         )
                     )
     if not candidates:
-        candidate = replace(
-            config,
-            group_size=1,
-            max_completion_len=32,
-            gradient_checkpointing=True,
+        return MemoryEstimate(
+            estimated_peak_gb=estimate, available_gb=available_unified_memory_gb,
+            fits=False, suggested_config=None, suggested_peak_gb=None, suggestions=(),
+            confidence=confidence, reduction_hint=reduction_hint,
         )
-    else:
-        candidate = max(candidates, key=lambda item: item[:4])[4]
+    candidate = max(candidates, key=lambda item: item[:4])[4]
 
     suggestions: list[str] = []
     if candidate.group_size != config.group_size:

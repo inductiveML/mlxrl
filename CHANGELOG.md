@@ -7,6 +7,22 @@ and this project uses semantic versioning once releases are cut.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Added
+
+- Train on JSONL prompts with exact-match scoring or a custom Python reward.
+- Export MLX-LM adapters, initialize from saved weights and resume periodic
+  checkpoints with Adam and CONF state.
+- Bundle example recipes and run an eight-update Quickstart with `mlxrl train`.
+
+### Changed
+
+- Use batched rollouts for standard single-turn KV caches and report how many
+  groups contain differing rewards. Use `--sequential` for the original path.
+- Require group sizes of at least two in training configs. Auto-fit returns no
+  suggested configuration when it cannot satisfy the memory budget.
+
 ## [0.4.2] - 2026-12-14
 
 ### Security
