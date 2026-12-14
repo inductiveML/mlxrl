@@ -1,43 +1,78 @@
 # mlxrl
 
-Fast on-policy MLX RL for Apple Silicon, including single-turn GRPO-family RL
-and multi-turn GiGPO; not a general RL framework, not preference tuning, and
-not distributed training.
-
-`mlxrl` is a small, single-process RL post-training library for LLMs on Apple
-Silicon. It is built around one idea: GRPO on MLX should be a fast batched
-rollout path with a thin loss and optimizer step on top, not a framework.
-
-The current implementation targets QLoRA GRPO/GiGPO on local 4-bit MLX models.
-It reuses `mlx-lm` model loading, LoRA layers, KV caches, and sampling
-utilities, and keeps generation and training in one Python process with one
-model object.
-
-`mlxrl` is pre-1.0. The correctness gates are stable, but import APIs and config
-fields may change before a 1.0 release.
+Train a 4-bit language model on your Mac with GRPO, score its answers with
+your own Python function and use the resulting LoRA adapter in MLX-LM.
+Generation, reference scoring and optimization share one model in one process.
 
 ## Quickstart
 
-Requires Apple Silicon, Python 3.11–3.14, MLX 0.32.2+, and MLX-LM 0.32.0+.
-See [SECURITY.md](SECURITY.md) for model trust boundaries and private reporting.
+Use an Apple Silicon Mac and Python 3.11–3.14. The commands below use the
+development version. From this checkout, install it in a virtual environment:
 
 ```bash
-git clone https://github.com/inductiveML/mlxrl.git
-cd mlxrl
-UV_CACHE_DIR=.uv-cache uv sync --all-groups
-UV_CACHE_DIR=.uv-cache uv run mlxrl train \
-  --config examples/qwen3_0_6b_grpo.toml \
-  --available-memory-gb 48
+python -m pip install .
+mlxrl train
+mlx_lm.generate --model mlx-community/Qwen3-0.6B-4bit \
+  --adapter-path runs/quickstart.adapter --ignore-chat-template \
+  --prompt "Question: What is 2 + 2? Answer:" --max-tokens 16
 ```
 
-For the measured 9B-on-48GB shape, use the checkpointed G=2 config:
+The first run downloads Qwen3 0.6B. The bundled recipe trains for eight
+updates on four repeating arithmetic prompts and writes a reusable adapter.
+Look for `mixed_reward_groups` to see how often samples earned different
+rewards. Zero means the group-relative objective had no reward signal.
+This is a training smoke test. Evaluate on unseen prompts before claiming gains.
+
+On a 48 GB M4 Max with the model cached, training and export took a median
+**4.66 seconds** with **1.81 GB** peak MLX allocation. See the
+[measurements and smaller memory estimates](benchmarks/results/quickstart_2026-12-14.md).
+
+## Train on your own prompts
+
+For a complete Python example, run [examples/custom_reward.py](examples/custom_reward.py).
+For an extended case study, see [teaching a 4B model a taste in names](examples/personal_taste_grpo/README.md).
+
+The single-turn CLI accepts a UTF-8 JSONL file. This example rewards a correct
+first word even when the model keeps writing.
 
 ```bash
-UV_CACHE_DIR=.uv-cache uv run mlxrl train \
-  --config examples/qwen35_9b_g2_checkpoint.toml \
-  --available-memory-gb 48 \
-  --dry-run
+cat > colors.jsonl <<'EOF'
+{"prompt":"One word. What color is grass? Answer:", "answer":"green"}
+{"prompt":"One word. What color is snow? Answer:", "answer":"white"}
+EOF
+cat > score.py <<'EOF'
+def reward(completion, row):
+    words = completion.lower().split()
+    return float(bool(words) and words[0].strip(".,!") == row["answer"])
+EOF
+mlxrl train --data colors.jsonl --reward-file score.py --output runs/colors.npz
 ```
+
+Rows cycle in file order. Without a callback, supply an `answer` for exact
+match after trimming whitespace. A callback can use any extra fields and must
+return a finite number. Only run trusted Python files. A dry run validates
+the records without executing the callback. Custom rows require single-turn
+training with arithmetic CONF disabled. See [SECURITY.md](SECURITY.md).
+
+## Save and resume
+
+```bash
+mlxrl train --steps 8 --checkpoint-every 4 --adapter-dir runs/demo
+mlxrl train --steps 12 --resume runs/demo --adapter-dir runs/continued
+```
+
+- `--output` names the diagnostic NPZ. By default the adapter directory
+  replaces its suffix with `.adapter`. A repeated run replaces files at those paths.
+- MLX-LM needs `adapters.safetensors` and `adapter_config.json`. Keep
+  `trainer.safetensors` for Adam, the step counter and CONF controller state.
+  Intermediate checkpoints live in subdirectories such as `runs/demo/step-4`.
+- `--steps` is the total, including completed updates. Repeat the same data,
+  reward file and training settings when resuming. Seeds and prompt offsets
+  follow the saved step. External callback state is outside the checkpoint.
+- Use `--init-adapter runs/demo` to start a fresh optimizer with compatible
+  exported weights. Match the base model and LoRA settings.
+- Single-turn training uses compiled batched rollouts for standard KV caches.
+  Hybrid cache layouts use sequential generation. Pass `--sequential` to force it.
 
 ## What Works
 
@@ -60,7 +95,7 @@ UV_CACHE_DIR=.uv-cache uv run mlxrl train \
 
 ## Install
 
-Install the PyPI distribution:
+Install the latest published release (the Quickstart above requires the development version):
 
 ```bash
 pip install inductive-mlxrl
@@ -436,6 +471,10 @@ UV_CACHE_DIR=.uv-cache uv run mlxrl train \
   --available-memory-gb 48 \
   --dry-run
 ```
+
+Pass `--auto-fit` to select a smaller training shape within the estimate.
+Use the memory available to this job. The estimate cannot enforce a hardware
+limit. Auto-fit rejects budgets with no feasible group of at least two samples.
 
 The estimator is calibrated to measured anchors: `6.245 GB` for
 Qwen3-0.6B/G4/prompt≈19/T256, `25.9 GB` for

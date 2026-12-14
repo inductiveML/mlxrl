@@ -59,3 +59,38 @@ def test_answer_tags_preserve_case_whitespace_and_empty_tag_precedence() -> None
     assert extract_answer("5 <answer> </answer> #### 9") is None
     assert extract_answer("<answer>first <answer>second</answer>") == "first <answer>second"
     assert extract_answer("<answer>unfinished #### 7") == "7"
+
+
+def test_jsonl_exact_match_and_custom_reward(tmp_path) -> None:
+    from mlxrl.data.tasks import Tasks, load_reward, read_jsonl
+
+    source = tmp_path / "train.jsonl"
+    source.write_text('\n{"prompt":"name","answer":"ivy","score":0.75}\n')
+    rows = read_jsonl(source)
+    assert Tasks(rows).score(" ivy\n", rows[0]) == 1
+    assert Tasks(rows).score("ivy!", rows[0]) == 0
+    plugin = tmp_path / "score.py"
+    plugin.write_text("def reward(text, row): return row['score'] if text else 0")
+    assert Tasks(rows, load_reward(plugin)).score("test", rows[0]) == .75
+    plugin.write_text("reward = 42")
+    with pytest.raises(ValueError, match="must define"):
+        load_reward(plugin)
+
+
+@pytest.mark.parametrize("line", ["", "not json", "[]", "{}", '{"prompt":"  "}', '{"prompt":"p"}'])
+def test_invalid_training_rows(line, tmp_path) -> None:
+    from mlxrl.data.tasks import Tasks, read_jsonl
+
+    source = tmp_path / "train.jsonl"
+    source.write_text(line)
+    with pytest.raises(ValueError):
+        Tasks(read_jsonl(source))
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "bad"])
+def test_custom_rewards_must_be_finite(value) -> None:
+    from mlxrl.data.tasks import Tasks
+
+    row = {"prompt": "test"}
+    with pytest.raises(ValueError, match="finite"):
+        Tasks([row], lambda text, data: value).score("completion", row)

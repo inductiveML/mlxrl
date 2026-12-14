@@ -80,6 +80,13 @@ include = [
 [tool.hatch.build.targets.wheel]
 packages = ["mlxrl"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"examples/qwen35_9b_g2_checkpoint.toml" = "mlxrl/recipes/qwen35_9b_g2_checkpoint.toml"
+"examples/qwen3_0_6b_confidence.toml" = "mlxrl/recipes/qwen3_0_6b_confidence.toml"
+"examples/qwen3_0_6b_gigpo_recurring.toml" = "mlxrl/recipes/qwen3_0_6b_gigpo_recurring.toml"
+"examples/qwen3_0_6b_grpo.toml" = "mlxrl/recipes/qwen3_0_6b_grpo.toml"
+"examples/qwen3_0_6b_score_centering.toml" = "mlxrl/recipes/qwen3_0_6b_score_centering.toml"
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
