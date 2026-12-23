@@ -12,6 +12,7 @@ import inspect
 import json
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from importlib import import_module
 from pathlib import Path
 
 from mlxrl.config import ConfigError, validate_output_path
@@ -79,13 +80,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def inspect_fast_paths() -> FastPathInspection:
+def inspect_fast_paths(targets: Sequence[str] = DEFAULT_TARGETS) -> FastPathInspection:
     import mlx_lm_lora.trainer.grpo_trainer as lora_grpo
-    import mlx_tune.rl_trainers as tune_rl
-    from mlx_tune import GRPOTrainer
 
-    tune_trainer_source = inspect.getsource(GRPOTrainer)
-    tune_generate_source = inspect.getsource(tune_rl.generate_with_log_probs)
+    tune_trainer_source = tune_generate_source = ""
+    if "mlx-tune" in targets:
+        if not dist_version("mlx-tune"):
+            raise SystemExit("The mlx-tune audit requires a separate mlx-tune installation.")
+        tune_trainer_source = inspect.getsource(import_module("mlx_tune").GRPOTrainer)
+        tune_rl = import_module("mlx_tune.rl_trainers")
+        tune_generate_source = inspect.getsource(tune_rl.generate_with_log_probs)
     lora_generate_source = inspect.getsource(lora_grpo.generate_grpo)
     return FastPathInspection(
         mlx_tune_prefix_cache=(
@@ -354,7 +358,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     targets = tuple(target.strip() for target in args.targets.split(",") if target.strip())
-    inspection = inspect_fast_paths()
+    inspection = inspect_fast_paths(targets)
     rows = build_audit_rows(args, targets, inspection)
     output, json_output = audit_artifact_paths(args)
     output.parent.mkdir(parents=True, exist_ok=True)

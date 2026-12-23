@@ -122,8 +122,8 @@ UV_CACHE_DIR=.uv-cache uv run mlxrl --help
 Python 3.11+ is required. The MLX runtime path is supported on Apple Silicon
 with Python 3.11 through 3.14, matching the current MLX wheel support window.
 Runtime dependencies are intentionally small: `mlx` and `mlx-lm` on macOS
-arm64. Development dependencies include `pytest`, `ruff`, `pyright`,
-`mlx-tune`, and `mlx-lm-lora` for comparison benchmarks.
+arm64. Development dependencies include `pytest`, `ruff`, `pyright`, and
+`mlx-lm-lora` for comparison benchmarks.
 The PyPI distribution name is `inductive-mlxrl`; the import package and console
 script remain `mlxrl`.
 
@@ -524,7 +524,7 @@ Run the Phase 4 harness:
 
 ```bash
 UV_CACHE_DIR=.uv-cache uv run python benchmarks/run_phase4.py run \
-  --targets mlxrl,mlx-lm,mlx-tune,mlx-lm-lora \
+  --targets mlxrl,mlx-lm,mlx-lm-lora \
   --model mlx-community/Qwen3-0.6B-4bit \
   --steps 100 \
   --warmup-steps 5 \
@@ -535,6 +535,11 @@ UV_CACHE_DIR=.uv-cache uv run python benchmarks/run_phase4.py run \
   --summary benchmarks/results/phase4.md \
   --allow-missing-baselines
 ```
+
+The historical `mlx-tune` comparison is now opt-in due to a
+[dependency advisory](https://github.com/inductiveML/mlxrl/blob/main/CONTRIBUTING.md#package-compatibility).
+To use a separately managed worker, add `mlx-tune` to `--targets` and supply
+`--mlx-tune-command`.
 
 The harness reports synchronized rollout tok/s, gradient seconds per step,
 samples/s, it/s, and peak MLX memory. `mlx-lm` targets are generation-only;

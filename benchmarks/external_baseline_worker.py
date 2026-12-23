@@ -13,8 +13,10 @@ import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import asdict
+from importlib import import_module
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from run_phase4 import (
     BenchResult,
@@ -386,9 +388,10 @@ def run_mlx_lm_lora(args: argparse.Namespace) -> BenchResult:
 
 def run_mlx_tune(args: argparse.Namespace) -> BenchResult:
     import mlx.core as mx
-    import mlx_tune._perf as perf
-    import mlx_tune.rl_trainers as rl_trainers
-    from mlx_tune import FastLanguageModel, GRPOConfig, GRPOTrainer
+
+    tune = import_module("mlx_tune")
+    perf = import_module("mlx_tune._perf")
+    rl_trainers = import_module("mlx_tune.rl_trainers")
 
     set_wired_limit(mx, args.wired_limit_mb)
     mx.random.seed(args.seed)
@@ -451,7 +454,7 @@ def run_mlx_tune(args: argparse.Namespace) -> BenchResult:
 
         return timed_step
 
-    model, tokenizer = FastLanguageModel.from_pretrained(
+    model, tokenizer = tune.FastLanguageModel.from_pretrained(
         model_name=args.model,
         max_seq_length=args.max_context,
         load_in_4bit=True,
@@ -460,7 +463,7 @@ def run_mlx_tune(args: argparse.Namespace) -> BenchResult:
     prompt_token_lengths = [
         encoded_prompt_token_count(tokenizer, row["prompt"]) for row in rows
     ]
-    model = FastLanguageModel.get_peft_model(
+    model = tune.FastLanguageModel.get_peft_model(
         model,
         r=args.rank,
         target_modules=[
@@ -480,12 +483,12 @@ def run_mlx_tune(args: argparse.Namespace) -> BenchResult:
         reward_index += 1
         return scalar_reward_with_tiebreaker(completion, answer) + 1e-6 * reward_index
 
-    trainer = GRPOTrainer(
+    trainer = tune.GRPOTrainer(
         model=model,
         train_dataset=rows,
         tokenizer=tokenizer,
         reward_fn=benchmark_reward,
-        args=GRPOConfig(
+        args=tune.GRPOConfig(
             loss_type="grpo",
             beta=args.beta,
             num_generations=args.group_size,
@@ -509,15 +512,12 @@ def run_mlx_tune(args: argparse.Namespace) -> BenchResult:
         mx.reset_peak_memory()
         measured_start = time.perf_counter()
 
-    rl_trainers.build_shared_prompt_cache = timed_build_shared_prompt_cache
-    rl_trainers.generate_with_log_probs = timed_generate_with_log_probs
-    perf.compiled_step = timed_compiled_step
-    try:
+    with (
+        patch.object(rl_trainers, "build_shared_prompt_cache", timed_build_shared_prompt_cache),
+        patch.object(rl_trainers, "generate_with_log_probs", timed_generate_with_log_probs),
+        patch.object(perf, "compiled_step", timed_compiled_step),
+    ):
         trainer.train()
-    finally:
-        rl_trainers.build_shared_prompt_cache = original_build_cache
-        rl_trainers.generate_with_log_probs = original_generate
-        perf.compiled_step = original_compiled_step
 
     calls_per_step = args.group_size + 1
     warmup_calls = args.warmup_steps * calls_per_step
