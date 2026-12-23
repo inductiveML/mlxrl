@@ -12,13 +12,26 @@ from benchmarks.audit_phase4_config import (
     render_markdown,
 )
 from benchmarks.run_phase4 import (
+    DEFAULT_TARGETS,
     BenchResult,
+    build_parser,
     controller_artifact_paths,
     enforce_gradient_timing_sanity,
+    external_command,
     format_result_line,
     render_summary,
     result_from_json,
+    validate_controller_args,
 )
+
+
+def test_mlx_tune_is_an_opt_in_external_baseline() -> None:
+    assert "mlx-tune" not in DEFAULT_TARGETS
+    args = build_parser().parse_args(
+        ["run", "--targets", "mlx-tune", "--mlx-tune-command", "custom-worker"]
+    )
+    validate_controller_args(args, args.targets.split(","))
+    assert external_command(args, "mlx-tune") == "custom-worker"
 
 
 def test_result_from_json_backfills_unified_token_denominator() -> None:

@@ -72,14 +72,13 @@ runtime dependencies marked for macOS arm64 and Python `<3.15` so universal
 resolvers do not try to solve MLX wheels for unsupported platform or Python
 splits.
 
-The development environment overrides mlx-tune 0.6's `datasets<4` constraint
-with `datasets>=5.0.1,<6` to avoid CVE-2026-66007. This only affects the external
-benchmark tools; the published package depends on MLX and MLX-LM. Remove the
-override when mlx-tune accepts a patched datasets release.
+The development environment constrains `datasets>=5.0.1,<6` for CVE-2026-66007.
+Keep the optional `mlx-tune` baseline outside the lockfile until its dependency
+tree can pass the full audit. Version 0.6 requires `datasets<4` and pulls in
+Pillow through MLX-VLM ([GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)).
+The published package depends on MLX and MLX-LM.
 
-Certifi and Pillow use a one-day package-age cutoff so their October 2026
-security patches can be installed promptly. Other dependencies retain the
-configured default cutoff.
+Certifi uses a one-day package-age cutoff for security patches.
 
 ## Release Cycle
 

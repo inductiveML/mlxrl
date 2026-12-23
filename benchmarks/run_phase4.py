@@ -35,7 +35,8 @@ from typing import Any
 
 from mlxrl.config import ConfigError, validate_output_path
 
-DEFAULT_TARGETS = ("mlxrl", "mlx-lm", "mlx-lm-g4", "mlx-tune", "mlx-lm-lora")
+DEFAULT_TARGETS = ("mlxrl", "mlx-lm", "mlx-lm-g4", "mlx-lm-lora")
+SUPPORTED_TARGETS = (*DEFAULT_TARGETS, "mlx-tune")
 DEFAULT_MODEL = "mlx-community/Qwen3-0.6B-4bit"
 MIN_SYNCED_GRADIENT_STEP_SECONDS = 0.010
 JSON_FIELDS = {
@@ -105,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     controller.add_argument(
         "--targets",
         default=",".join(DEFAULT_TARGETS),
-        help="Comma-separated targets. Built-ins: mlxrl, mlx-lm, mlx-lm-g4.",
+        help="Comma-separated targets. mlx-tune requires a separately provided baseline.",
     )
     controller.add_argument("--passes", type=int, default=2)
     controller.add_argument("--output", default="benchmarks/results/phase4_results.jsonl")
@@ -198,7 +199,7 @@ def validate_controller_args(args: argparse.Namespace, targets: Sequence[str]) -
                 "iogpu.wired_limit_mb mismatch: "
                 f"expected {args.wired_limit_mb}, observed {current}."
             )
-    unknown = [target for target in targets if target not in DEFAULT_TARGETS]
+    unknown = [target for target in targets if target not in SUPPORTED_TARGETS]
     if unknown:
         raise SystemExit(f"Unknown target(s): {', '.join(unknown)}")
 
