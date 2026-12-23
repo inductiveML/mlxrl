@@ -7,6 +7,20 @@ and this project uses semantic versioning once releases are cut.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-23
+
+### Security
+
+- Update the locked versions of Docutils to 0.23.1 and Transformers to 5.25.0
+  to address security advisories. The PyPI runtime requirements are unchanged.
+- Make the `mlx-tune` benchmark opt-in to remove an unpatched Pillow dependency
+  from the development environment. A separately managed worker can still run
+  through `--mlx-tune-command`.
+
+### Changed
+
+- Update the locked Ruff version to 0.17.7.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
